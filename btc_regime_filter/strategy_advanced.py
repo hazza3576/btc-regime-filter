@@ -177,18 +177,23 @@ def strategy_g7(close: pd.Series) -> pd.Series:
 
 
 def strategy_g8(close: pd.Series) -> pd.Series:
-    """Full stack: Bayesian * vol target * dual momentum confirm.
+    """Full stack: Bayesian * vol target * dual momentum + half re-entry + vol governor.
 
-    Four independent layers:
-    1. Bayesian regime probability (0-1 smooth)
-    2. Vol target scalar (constant risk)
+    Core layers (full confirmation):
+    1. Bayesian regime probability (0-1 smooth, threshold 0.6)
+    2. Vol target scalar (50% target, 25d window)
     3. Momentum gate (ROC20: >0 full, >-5 half)
     4. Fast momentum filter (ROC10: <-5 kills, <0 halves)
+
+    Half re-entry: 30% position when price>EMA200 + ROC30>0 (catches trends early)
+    Vol governor: scales down when realized vol > 0.5 annualized (protects in crashes)
     """
     ema200, ema50, returns, mom20, vpctl = _ema_base(close)
     prob = bayesian_regime_prob(close, ema200, ema50, mom20, vpctl)
-    vt = vol_target_scalar(returns, target_vol=0.60, window=30)
+    vt = vol_target_scalar(returns, target_vol=0.50, window=25)
     mom10 = roc(close, 10)
+    mom30 = roc(close, 30)
+    rv = returns.rolling(25).std() * np.sqrt(365)
 
     mom_gate = pd.Series(0.0, index=close.index)
     for i in range(len(close)):
@@ -205,6 +210,24 @@ def strategy_g8(close: pd.Series) -> pd.Series:
             pos.iloc[i] = 0.0
         elif not pd.isna(mom10.iloc[i]) and mom10.iloc[i] < 0:
             pos.iloc[i] *= 0.5
+
+    # Half re-entry: when full signal is 0 but price>EMA200 and 30d trend positive
+    for i in range(len(close)):
+        if pos.iloc[i] > 0.01:
+            continue
+        if pd.isna(ema200.iloc[i]) or pd.isna(mom30.iloc[i]):
+            continue
+        if close.iloc[i] > ema200.iloc[i] and mom30.iloc[i] > 0:
+            pos.iloc[i] = 0.3 * min(vt.iloc[i], 1.0)
+
+    # Vol governor: scale down when realized vol exceeds 50% annualized
+    for i in range(len(close)):
+        if pd.isna(rv.iloc[i]):
+            continue
+        if rv.iloc[i] > 0.9:
+            pos.iloc[i] *= 0.5 / rv.iloc[i]
+        elif rv.iloc[i] > 0.5:
+            pos.iloc[i] *= 1.0 - (rv.iloc[i] - 0.5) / (0.9 - 0.5) * 0.5
 
     return _rebalance(pos, close)
 
